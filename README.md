@@ -85,6 +85,76 @@ Dpd::pickupPointsNear(52.2277, 20.9894, 500);      // within 500 m
 Dpd::pickupPoint('PL11523');
 ```
 
+## Status tracking
+
+DPD has no status webhook, so `dpd:track` polls InfoServices and dispatches `ShipmentStatusChanged` whenever the
+latest event of a waybill has a new business code (the first check of a waybill dispatches too). The last seen code
+is kept in the cache (`DPD_TRACKING_CACHE_STORE`, `DPD_TRACKING_TTL` seconds, 30 days by default). An error for one
+waybill is reported and the others are still checked; the command then exits with a failure code.
+
+```bash
+php artisan dpd:track 0000899447393Q 0000899447394Q
+```
+
+Without arguments the command tracks the waybills returned by a resolver configured in `dpd.tracking.resolver`
+(an invokable class resolved from the container):
+
+```php
+// config/dpd.php: 'tracking' => [..., 'resolver' => App\Shipping\UndeliveredDpdWaybills::class],
+final class UndeliveredDpdWaybills
+{
+    public function __invoke(): iterable
+    {
+        return Order::query()->whereNotNull('dpd_waybill')->whereNull('delivered_at')
+            ->where('shipped_at', '>=', now()->subDays(30))->pluck('dpd_waybill');
+    }
+}
+
+// routes/console.php
+Schedule::command('dpd:track')->everyThirtyMinutes()->withoutOverlapping();
+
+// a listener
+Event::listen(function (Beziworld\Dpd\Events\ShipmentStatusChanged $event) {
+    if ($event->isDelivered()) {
+        Order::where('dpd_waybill', $event->trackingNumber)->update(['delivered_at' => $event->event->occurredAt]);
+    }
+});
+```
+
+## Testing your application
+
+`Dpd::fake()` replaces DPDServices, InfoServices and MyPudo responses with canned ones, so the real client and data
+objects run in your tests without network access. Assertions see only requests sent to DPD.
+
+```php
+use Beziworld\Dpd\Facades\Dpd;
+
+Dpd::fake();                                                        // waybill 0000899447393Q, labels, delivered event
+Dpd::fake(['/public/routing/v1/postalCode*' => ['status' => 'POSTAL_CODE_NOT_FOUND']]);  // override any endpoint
+Dpd::fake(['tracking' => $soapEnvelope]);                          // InfoServices answer as a SOAP string
+
+$this->post('/orders/1001/ship');
+
+Dpd::assertShipmentCreated(fn (array $body) => $body['packages'][0]['reference'] === 'ORDER-1001');
+Dpd::assertLabelRequested('0000899447393Q');
+Dpd::assertPickupOrdered();
+Dpd::assertSentCount(2);
+Dpd::assertNothingSent();
+```
+
+## Reliability and diagnostics
+
+- **Retries:** connection errors, HTTP 429 and 5xx responses of tracking, pickup point, postal code and pickup window
+  lookups and of label downloads are retried with an exponential delay (`DPD_RETRY_ATTEMPTS=3`,
+  `DPD_RETRY_SLEEP=200` ms, `1` disables it). SOAP faults are answers, not transient failures, and are not repeated.
+  Registering packages, generating protocols and ordering or cancelling pickups are never retried, because DPD has
+  no idempotency key and a retry could create a duplicate.
+- **Logging:** set `DPD_LOG_CHANNEL` to a log channel to record the method, URL, status and duration of every
+  request. Bodies, headers and credentials (including the MyPudo key) are never logged.
+- **Health check:** `php artisan dpd:ping` verifies the DPDServices credentials with a read-only postal code lookup.
+- **About:** `php artisan about` shows the environment, which credentials are set, the tracking resolver and the log
+  channel.
+
 ## Errors
 
 | Exception | When |

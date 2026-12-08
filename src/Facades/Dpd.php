@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Beziworld\Dpd\Facades;
 
 use Beziworld\Dpd\DpdClient;
+use Beziworld\Dpd\Testing\DpdFake;
+use Closure;
+use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Support\Facades\Facade;
 
 /**
@@ -26,8 +29,76 @@ use Illuminate\Support\Facades\Facade;
  */
 final class Dpd extends Facade
 {
+    /**
+     * Replaces DPD HTTP responses with canned ones for the current test.
+     *
+     * @param array<string, mixed> $responses Overrides keyed by an API path pattern, see DpdFake::fake().
+     */
+    public static function fake(array $responses = []): DpdFake
+    {
+        return self::testDouble()->fake($responses);
+    }
+
+    /**
+     * @param (Closure(\Illuminate\Http\Client\Request): bool)|null $callback
+     */
+    public static function assertSent(?Closure $callback = null): void
+    {
+        self::testDouble()->assertSent($callback);
+    }
+
+    /**
+     * @param (Closure(\Illuminate\Http\Client\Request): bool)|null $callback
+     */
+    public static function assertNotSent(?Closure $callback = null): void
+    {
+        self::testDouble()->assertNotSent($callback);
+    }
+
+    public static function assertSentCount(int $count): void
+    {
+        self::testDouble()->assertSentCount($count);
+    }
+
+    public static function assertNothingSent(): void
+    {
+        self::testDouble()->assertNothingSent();
+    }
+
+    /**
+     * @param (Closure(array<array-key, mixed>): bool)|null $callback
+     */
+    public static function assertShipmentCreated(?Closure $callback = null): void
+    {
+        self::testDouble()->assertShipmentCreated($callback);
+    }
+
+    public static function assertLabelRequested(?string $waybill = null): void
+    {
+        self::testDouble()->assertLabelRequested($waybill);
+    }
+
+    public static function assertPickupOrdered(): void
+    {
+        self::testDouble()->assertPickupOrdered();
+    }
+
+    /**
+     * @param (Closure(\Illuminate\Http\Client\Request): bool)|null $callback
+     * @return \Illuminate\Support\Collection<int, \Illuminate\Http\Client\Request>
+     */
+    public static function recorded(?Closure $callback = null): \Illuminate\Support\Collection
+    {
+        return self::testDouble()->recorded($callback);
+    }
+
     protected static function getFacadeAccessor(): string
     {
         return DpdClient::class;
+    }
+
+    private static function testDouble(): DpdFake
+    {
+        return new DpdFake(static::getFacadeApplication()?->make(HttpFactory::class) ?? new HttpFactory());
     }
 }

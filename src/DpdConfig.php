@@ -6,6 +6,7 @@ namespace Beziworld\Dpd;
 
 use Beziworld\Dpd\Data\Address;
 use Beziworld\Dpd\Exceptions\InvalidConfiguration;
+use Beziworld\Dpd\Support\RetryPolicy;
 
 /**
  * Validated, immutable view of the "dpd" configuration file.
@@ -37,6 +38,9 @@ final readonly class DpdConfig
         public string $trackingLanguage = 'PL',
         #[\SensitiveParameter]
         public ?string $pudoKey = null,
+        public int $retryAttempts = 3,
+        public int $retrySleep = 200,
+        public ?string $logChannel = null,
     ) {}
 
     /**
@@ -88,11 +92,24 @@ final readonly class DpdConfig
             trackingChannel: $string($tracking, 'channel'),
             trackingLanguage: $string($tracking, 'language') ?? 'PL',
             pudoKey: $string($pudo, 'key'),
+            retryAttempts: self::positiveInt(data_get($config, 'retry.attempts'), 3),
+            retrySleep: self::positiveInt(data_get($config, 'retry.sleep'), 200),
+            logChannel: is_string($channel = data_get($config, 'log.channel')) && trim($channel) !== '' ? trim($channel) : null,
         );
     }
 
     public function baseUrl(): string
     {
         return $this->sandbox ? 'https://dpdservicesdemo.dpd.com.pl' : 'https://dpdservices.dpd.com.pl';
+    }
+
+    public function retryPolicy(): RetryPolicy
+    {
+        return new RetryPolicy($this->retryAttempts, $this->retrySleep);
+    }
+
+    private static function positiveInt(mixed $value, int $default): int
+    {
+        return is_numeric($value) && (int) $value >= 1 ? (int) $value : $default;
     }
 }

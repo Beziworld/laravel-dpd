@@ -30,6 +30,32 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Retries and logging
+    |--------------------------------------------------------------------------
+    |
+    | Connection errors, HTTP 429 and 5xx responses of requests that are safe
+    | to repeat (tracking, pickup points, postal code and pickup window
+    | lookups, labels of registered parcels) are retried with an exponential
+    | delay (attempts is the total number of tries, 1 disables retrying).
+    | Registering packages, generating protocols and ordering pickups are never
+    | retried, because DPD offers no idempotency key for them.
+    |
+    | Set a log channel to record the method, URL, status and duration of
+    | every request. Bodies, headers and credentials are never logged.
+    |
+    */
+
+    'retry' => [
+        'attempts' => (int) env('DPD_RETRY_ATTEMPTS', 3),
+        'sleep' => (int) env('DPD_RETRY_SLEEP', 200),
+    ],
+
+    'log' => [
+        'channel' => env('DPD_LOG_CHANNEL'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Labels
     |--------------------------------------------------------------------------
     |
@@ -68,6 +94,13 @@ return [
     |
     | Tracking uses separate credentials with a channel, issued by DPD.
     |
+    | The "dpd:track" command dispatches ShipmentStatusChanged when the latest
+    | event of a waybill changes. Without arguments it tracks the waybills
+    | returned by the resolver: an invokable class, resolved from the
+    | container, returning an iterable of waybills (e.g. of undelivered
+    | orders). The last seen status is kept in the cache store for "ttl"
+    | seconds.
+    |
     */
 
     'tracking' => [
@@ -75,6 +108,9 @@ return [
         'password' => env('DPD_TRACKING_PASSWORD'),
         'channel' => env('DPD_TRACKING_CHANNEL'),
         'language' => env('DPD_TRACKING_LANGUAGE', 'PL'),
+        'resolver' => null,
+        'cache_store' => env('DPD_TRACKING_CACHE_STORE'),
+        'ttl' => (int) env('DPD_TRACKING_TTL', 60 * 60 * 24 * 30),
     ],
 
     /*

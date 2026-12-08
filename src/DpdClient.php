@@ -12,6 +12,7 @@ use Beziworld\Dpd\Data\PickupPoint;
 use Beziworld\Dpd\Data\TrackingEvent;
 use Beziworld\Dpd\Exceptions\ApiException;
 use Beziworld\Dpd\Exceptions\InvalidConfiguration;
+use Beziworld\Dpd\Support\HttpLogger;
 use Beziworld\Dpd\Support\Soap;
 use Carbon\CarbonImmutable;
 use Closure;
@@ -20,20 +21,27 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
+use Psr\Log\LoggerInterface;
 
 /**
  * DPD Polska client.
  *
  * Shipments, labels, protocols and courier pickups use the DPDServices REST
  * API (HTTP Basic plus the x-dpd-fid header); tracking uses the
- * InfoServices SOAP API; pickup points come from MyPudo. Shipment
- * registration is never retried automatically.
+ * InfoServices SOAP API; pickup points come from MyPudo.
+ *
+ * Transient failures (connection errors, HTTP 429 and 5xx) are retried only
+ * for requests that are safe to repeat: tracking, pickup points, postal code
+ * and pickup window lookups and labels of registered parcels. Registering
+ * packages, generating protocols and ordering or cancelling courier pickups
+ * have no idempotency key, so they are sent exactly once.
  */
 final class DpdClient
 {
     public function __construct(
         private readonly HttpFactory $http,
         private readonly DpdConfig $config,
+        private readonly ?LoggerInterface $logger = null,
     ) {}
 
     public function config(): DpdConfig
@@ -105,7 +113,7 @@ final class DpdClient
      */
     public function labels(array $waybills, string $sessionType = 'DOMESTIC', ?string $format = null, ?string $page = null, ?string $type = null): string
     {
-        $data = $this->rest('generateSpedLabels', fn(): Response => $this->api()->post('/public/shipment/v1/generateSpedLabels', [
+        $data = $this->rest('generateSpedLabels', fn(): Response => $this->api(retry: true)->post('/public/shipment/v1/generateSpedLabels', [
             'labelSearchParams' => [
                 'policy' => 'STOP_ON_FIRST_ERROR',
                 'session' => ['type' => $sessionType, 'packages' => [['parcels' => self::parcels($waybills)]]],
@@ -145,7 +153,7 @@ final class DpdClient
      */
     public function courierAvailability(string $postalCode, string $countryCode = 'PL'): array
     {
-        $data = $this->rest('courierOrderAvailability', fn(): Response => $this->api()->get('/public/courierorder/v1/courierOrderAvailability', [
+        $data = $this->rest('courierOrderAvailability', fn(): Response => $this->api(retry: true)->get('/public/courierorder/v1/courierOrderAvailability', [
             'countryCode' => $countryCode,
             'zipCode' => Address::postalCode($postalCode),
         ]));
@@ -234,7 +242,7 @@ final class DpdClient
     public function postalCodeExists(string $postalCode, string $countryCode = 'PL'): bool
     {
         try {
-            $this->rest('postalCode', fn(): Response => $this->api()->get('/public/routing/v1/postalCode', [
+            $this->rest('postalCode', fn(): Response => $this->api(retry: true)->get('/public/routing/v1/postalCode', [
                 'countryCode' => $countryCode,
                 'zipCode' => Address::postalCode($postalCode),
             ]));
@@ -269,8 +277,7 @@ final class DpdClient
         ]);
 
         try {
-            $response = $this->http->createPendingRequest()
-                ->timeout($this->config->timeout)
+            $response = $this->request(retry: true)
                 ->withHeaders(['SOAPAction' => '""'])
                 ->withBody($envelope, 'text/xml; charset=utf-8')
                 ->post(DpdConfig::INFO_ENDPOINT);
@@ -339,8 +346,7 @@ final class DpdClient
         $key = $this->config->pudoKey ?? throw InvalidConfiguration::missing('pudo.key', 'DPD_PUDO_KEY');
 
         try {
-            $response = $this->http->createPendingRequest()
-                ->timeout($this->config->timeout)
+            $response = $this->request(retry: true)
                 ->acceptJson()
                 ->get(DpdConfig::PUDO_URL . $path, $query + ['key' => $key]);
         } catch (ConnectionException $exception) {
@@ -367,15 +373,28 @@ final class DpdClient
         return $points;
     }
 
-    private function api(): PendingRequest
+    private function api(bool $retry = false): PendingRequest
     {
-        return $this->http->createPendingRequest()
+        return $this->request($retry)
             ->baseUrl($this->config->baseUrl())
-            ->timeout($this->config->timeout)
             ->withBasicAuth($this->config->login, $this->config->password)
             ->withHeaders(['x-dpd-fid' => (string) $this->config->masterFid])
             ->acceptJson()
             ->asJson();
+    }
+
+    /**
+     * Base request with the timeout, the optional request logger and, for requests that are safe to repeat, the retry policy.
+     */
+    private function request(bool $retry): PendingRequest
+    {
+        $request = $this->http->createPendingRequest()->timeout($this->config->timeout);
+
+        if ($this->logger !== null) {
+            $request->withMiddleware(HttpLogger::middleware($this->logger, 'DPD'));
+        }
+
+        return $retry ? $this->config->retryPolicy()->apply($request) : $request;
     }
 
     /**
